@@ -1,0 +1,148 @@
+name: Piloto de check entre repositórios
+run-name: Piloto privado - ${{ inputs.cenario }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Número do PR descartável
+        required: true
+        type: number
+      cenario:
+        description: Cenário
+        required: true
+        type: choice
+        options: [verde, falha-intencional]
+
+permissions: {}
+
+env:
+  SOURCE_OWNER: jotaduo2-eng
+  SOURCE_REPO: jotaduo-atendimento-twenty
+  FIXTURE: docs/work/fixtures/ci-espelho-piloto.txt
+  PR: ${{ inputs.pr }}
+  SCENARIO: ${{ inputs.cenario }}
+
+jobs:
+  input:
+    if: github.ref == 'refs/heads/main'
+    environment: ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      check_sha: ${{ steps.read.outputs.check_sha }}
+      tested_sha: ${{ steps.read.outputs.tested_sha }}
+      fixture_ok: ${{ steps.read.outputs.fixture_ok }}
+    steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app
+        with:
+          app-id: ${{ vars.PILOT_APP_ID }}
+          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+          owner: ${{ env.SOURCE_OWNER }}
+          repositories: ${{ env.SOURCE_REPO }}
+          permission-contents: read
+          permission-pull-requests: read
+      - name: Resolver os SHAs e ler somente a fixture
+        id: read
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]]
+          case "$SCENARIO" in verde|falha-intencional) ;; *) exit 1 ;; esac
+          source="repos/$SOURCE_OWNER/$SOURCE_REPO"
+          pr="$(gh api "$source/pulls/$PR")"
+          jq -e --arg repo "$SOURCE_OWNER/$SOURCE_REPO" '
+            .state == "open" and .draft == true and
+            .base.ref == "main" and .head.ref == "codex/piloto-check-privado" and
+            .head.repo.full_name == $repo and .base.repo.full_name == $repo
+          ' <<< "$pr" >/dev/null
+          check="$(jq -r .head.sha <<< "$pr")"
+          tested="$check"
+          [[ "$check" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$SCENARIO" == falha-intencional ]]; then
+            tested="$(jq -r .merge_commit_sha <<< "$pr")"
+            [[ "$tested" =~ ^[0-9a-f]{40}$ && "$tested" != "$check" ]]
+            [[ "$(gh api "$source/git/commits/$tested" --jq '.parents[1].sha')" == "$check" ]]
+          fi
+          body="$(gh api "$source/contents/$FIXTURE?ref=$tested" --jq '
+            select(.type == "file" and .encoding == "base64" and .size <= 100) | .content
+          ')"
+          [[ -n "$body" ]]
+          current="$(printf '%s' "$body" | base64 --decode)"
+          [[ "$current" == 'agendamento-sintetico: confirmado' ]]
+          printf 'check_sha=%s\ntested_sha=%s\nfixture_ok=true\n' "$check" "$tested" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: input
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Exercitar o cenário sintético
+        shell: bash
+        env:
+          FIXTURE_OK: ${{ needs.input.outputs.fixture_ok }}
+          CHECK_SHA: ${{ needs.input.outputs.check_sha }}
+          TESTED_SHA: ${{ needs.input.outputs.tested_sha }}
+        run: |
+          [[ "$FIXTURE_OK" == true ]]
+          start="$(date +%s%3N)"
+          rc=0
+          [[ "$SCENARIO" == verde ]] || rc=1
+          time_ms=$(( $(date +%s%3N) - start ))
+          conclusion=success
+          (( rc == 0 )) || conclusion=failure
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          mkdir -p evidence
+          jq -n --arg source "$SOURCE_OWNER/$SOURCE_REPO" --argjson pr "$PR" \
+            --arg tested "$TESTED_SHA" --arg check "$CHECK_SHA" --arg url "$run_url" \
+            --arg conclusion "$conclusion" --argjson rc "$rc" --argjson ms "$time_ms" '
+              {sourceRepository: $source, pullRequest: $pr, testedSha: $tested,
+               checkSha: $check, runUrl: $url, conclusion: $conclusion,
+               suites: [{name: "fixture-agendamento", exitCode: $rc, durationMs: $ms}]}
+            ' > evidence/resultado.json
+          printf '# Piloto de check entre repositórios\n\n- PR #%s\n- SHA testado: %s\n- SHA do check: %s\n- Conclusão: %s (%s ms)\n- Execução: %s\n' \
+            "$PR" "$TESTED_SHA" "$CHECK_SHA" "$conclusion" "$time_ms" "$run_url" |
+            tee evidence/summary.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+      - name: Anexar evidência
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: evidencia-${{ inputs.cenario }}
+          path: evidence/
+          if-no-files-found: error
+
+  report:
+    needs: [input, test]
+    if: ${{ always() && needs.input.result == 'success' && (needs.test.result == 'success' || needs.test.result == 'failure') }}
+    environment: ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app
+        with:
+          app-id: ${{ vars.PILOT_APP_ID }}
+          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+          owner: ${{ env.SOURCE_OWNER }}
+          repositories: ${{ env.SOURCE_REPO }}
+          permission-checks: write
+      - name: Publicar o check na ponta do PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          CHECK_SHA: ${{ needs.input.outputs.check_sha }}
+          TESTED_SHA: ${{ needs.input.outputs.tested_sha }}
+          CONCLUSION: ${{ needs.test.result }}
+        run: |
+          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ && "$TESTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          case "$CONCLUSION" in success|failure) ;; *) exit 1 ;; esac
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh api --method POST "repos/$SOURCE_OWNER/$SOURCE_REPO/check-runs" \
+            -f "name=ci-publico-piloto ($SCENARIO)" -f "head_sha=$CHECK_SHA" \
+            -f status=completed -f "conclusion=$CONCLUSION" -f "details_url=$run_url" \
+            -f "output[title]=Piloto $SCENARIO" \
+            -f "output[summary]=PR #$PR. SHA testado: $TESTED_SHA. SHA do check: $CHECK_SHA." \
+            --jq '{id, head_sha, conclusion, details_url}'
