@@ -1,0 +1,144 @@
+name: Executar matriz da fase 3
+on:
+  workflow_call:
+    inputs:
+      sha:
+        required: true
+        type: string
+      cache:
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  teste:
+    if: github.ref == 'refs/heads/main'
+    name: Modelo com cache ${{ inputs.cache }}
+    environment: ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      FASE3_APP_COMMIT: ${{ inputs.sha }}
+      MODO: ${{ inputs.cache }}
+      # Somente estes bytes públicos podem ir para o cache do espelho.
+      GGUF: qwen2.5-1.5b-instruct-q4_k_m.gguf
+      GGUF_SHA: 6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e
+    steps:
+      - name: Conferir entrada
+        run: |
+          [[ "$FASE3_APP_COMMIT" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$MODO" == frio || "$MODO" == quente ]]
+
+      - name: Emitir credencial de leitura do Atendimento
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.PILOT_APP_ID }}
+          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+          owner: jotaduo2-eng
+          repositories: jotaduo-atendimento-twenty
+          permission-contents: read
+          skip-token-revoke: true
+
+      - name: Conferir a branch autorizada da origem
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          branch=$(gh api repos/jotaduo2-eng/jotaduo-atendimento-twenty/git/ref/heads/codex/fase3-cenarios-runner --jq .object.sha)
+          [[ "$branch" == "$FASE3_APP_COMMIT" ]]
+
+      - name: Obter a matriz e os módulos da Atendente
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: jotaduo2-eng/jotaduo-atendimento-twenty
+          ref: ${{ inputs.sha }}
+          token: ${{ steps.app.outputs.token }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /packages/jotaduo-atendimento/package.json
+            /packages/jotaduo-atendimento/src/
+            /packages/jotaduo-atendimento/testes-fase3/
+
+      - name: Revogar a credencial antes de executar o código
+        if: always() && steps.app.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: gh api --method DELETE /installation/token
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.13.0'
+
+      - name: Calcular chave exclusiva da dupla
+        id: chave
+        env:
+          RUNNER_HASH: ${{ hashFiles('packages/jotaduo-atendimento/testes-fase3/runner.sh') }}
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$FASE3_APP_COMMIT" && "$RUNNER_HASH" =~ ^[a-f0-9]{64}$ ]]
+          echo "key=fase3-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GGUF_SHA-$RUNNER_HASH" >> "$GITHUB_OUTPUT"
+
+      - name: Restaurar exatamente o GGUF da primeira máquina
+        if: inputs.cache == 'quente'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/gguf/${{ env.GGUF }}
+          key: ${{ steps.chave.outputs.key }}
+          fail-on-cache-miss: true
+
+      - name: Rodar os quatro cenários no mesmo modelo
+        id: matriz
+        run: |
+          dir=packages/jotaduo-atendimento/testes-fase3
+          cache_dir="$RUNNER_TEMP/gguf"
+          if [[ "$MODO" == frio ]]; then
+            [[ ! -e "$cache_dir" ]]
+          else
+            printf '%s  %s\n' "$GGUF_SHA" "$cache_dir/$GGUF" | sha256sum --check --status
+          fi
+          env -i HOME="$HOME" PATH="$PATH" LANG=C.UTF-8 \
+            FASE3_MODEL_CACHE="$cache_dir" FASE3_APP_COMMIT="$FASE3_APP_COMMIT" \
+            FASE3_INFRA_REPORT="$RUNNER_TEMP/infra.json" FASE3_REPORT="$RUNNER_TEMP/matriz.json" \
+            bash "$dir/runner.sh" node "$dir/matriz.mjs" >"$RUNNER_TEMP/execucao.log" 2>&1
+
+      - name: Conferir os bytes públicos antes de salvar
+        id: conferir
+        if: ${{ !cancelled() && inputs.cache == 'frio' && steps.matriz.outcome != 'skipped' }}
+        run: |
+          file="$RUNNER_TEMP/gguf/$GGUF"
+          [[ -f "$file" && ! -L "$file" && ! -L "$RUNNER_TEMP/gguf" ]]
+          printf '%s  %s\n' "$GGUF_SHA" "$file" | sha256sum --check --status
+
+      - name: Guardar somente os pesos públicos
+        if: ${{ !cancelled() && steps.conferir.outcome == 'success' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/gguf/${{ env.GGUF }}
+          key: ${{ steps.chave.outputs.key }}
+
+      - name: Registrar e verificar evidência por cenário
+        if: ${{ !cancelled() && steps.matriz.outcome != 'skipped' }}
+        run: |
+          infra="$RUNNER_TEMP/infra.json"
+          matrix="$RUNNER_TEMP/matriz.json"
+          echo "Commit \`$FASE3_APP_COMMIT\`, cache $MODO." >> "$GITHUB_STEP_SUMMARY"
+          if ! jq -e '.fase == "matriz"' "$infra" >/dev/null 2>&1; then
+            echo "Falha de infraestrutura antes da matriz." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if [[ ! -s "$matrix" ]]; then
+            echo "A matriz terminou sem registrar o resultado dos cenários." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          jq -er '"Preparo: \(.preparoSegundos | tonumber) s. Primeira resposta: \(.primeiraRespostaSegundos | tonumber) s."' "$infra" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$MODO" == frio ]]; then esperado=ausente; else esperado=verificado; fi
+          jq -e --arg commit "$FASE3_APP_COMMIT" --arg cache "$esperado" --arg checksum "$GGUF_SHA" \
+            '.commit == $commit and .cacheModelo == $cache and .sha256 == $checksum and .fase == "matriz"' "$infra" >/dev/null
+          for caso in preco-cadastrado preco-ausente agenda-sem-comprovante urgencia; do
+            resultado=$(jq -er --arg id "$caso" \
+              '[.cenarios[] | select(.id == $id)] | if length != 1 then "ausente" elif .[0].aprovado == true then "passou" elif .[0].falha == "infraestrutura" then "falha de infraestrutura" else "falha de comportamento" end' "$matrix")
+            echo "- $caso — $resultado" >> "$GITHUB_STEP_SUMMARY"
+          done
+          jq -e --arg commit "$FASE3_APP_COMMIT" \
+            '.commit == $commit and ([.cenarios[].id] | sort == ["agenda-sem-comprovante","preco-ausente","preco-cadastrado","urgencia"]) and all(.cenarios[]; .aprovado == true)' "$matrix" >/dev/null

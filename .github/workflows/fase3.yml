@@ -1,0 +1,26 @@
+name: Fase 3 da Atendente
+run-name: Matriz da fase 3 em ${{ inputs.sha }}
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Commit completo da branch interna de teste
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  frio:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/fase3-job.yml
+    with:
+      sha: ${{ inputs.sha }}
+      cache: frio
+  quente:
+    needs: frio
+    if: always() && !cancelled() && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/fase3-job.yml
+    with:
+      sha: ${{ inputs.sha }}
+      cache: quente
