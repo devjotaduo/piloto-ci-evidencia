@@ -1,0 +1,91 @@
+name: Contrato de evidencia
+run-name: Piloto ${{ inputs.cenario }} - PR ${{ inputs.pr }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Número do PR sintético
+        required: true
+        type: number
+      cenario:
+        description: Cenário do piloto
+        required: true
+        type: choice
+        options: [verde, falha-intencional]
+
+permissions:
+  contents: read
+
+jobs:
+  validar:
+    name: Verificar cenário
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PR_NUMBER: ${{ inputs.pr }}
+      SCENARIO: ${{ inputs.cenario }}
+    steps:
+      - name: Executar suíte e construir evidência
+        shell: bash
+        run: |
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
+          remote="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          work="$RUNNER_TEMP/fixture"
+          git init -q "$work"
+          git -C "$work" fetch --no-tags "$remote" "refs/pull/$PR_NUMBER/head:refs/pilot/head"
+          head_sha="$(git -C "$work" rev-parse refs/pilot/head)"
+          [[ "$head_sha" == "$GITHUB_SHA" ]]
+          selected_ref=refs/pilot/head
+          if [[ "$SCENARIO" == falha-intencional ]]; then
+            git -C "$work" fetch --no-tags "$remote" "refs/pull/$PR_NUMBER/merge:refs/pilot/merge"
+            selected_ref=refs/pilot/merge
+            [[ "$(git -C "$work" rev-parse refs/pilot/merge^2)" == "$head_sha" ]]
+          fi
+          git -C "$work" checkout --quiet --detach "$selected_ref"
+          export TESTED_SHA
+          TESTED_SHA="$(git -C "$work" rev-parse HEAD)"
+          start="$(date +%s%3N)"
+          export EXIT_CODE=0
+          grep -qx 'agendamento-sintetico: confirmado' "$work/fixture.txt" || EXIT_CODE=$?
+          export DURATION_MS=$(( $(date +%s%3N) - start ))
+          export RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          mkdir -p evidence
+          node --input-type=module <<'NODE'
+          import { appendFileSync, writeFileSync } from 'node:fs';
+          const env = process.env;
+          const exitCode = Number(env.EXIT_CODE);
+          const result = {
+            sourceRepository: env.GITHUB_REPOSITORY,
+            pullRequest: Number(env.PR_NUMBER),
+            testedSha: env.TESTED_SHA,
+            checkSha: env.GITHUB_SHA,
+            runUrl: env.RUN_URL,
+            execution: 'github-actions',
+            conclusion: exitCode === 0 ? 'success' : 'failure',
+            suites: [{ name: 'fixture-agendamento', exitCode, durationMs: Number(env.DURATION_MS) }],
+          };
+          const summary = [
+            '# Piloto sintético',
+            '',
+            `- PR: #${result.pullRequest}`,
+            `- SHA testado: \`${result.testedSha}\``,
+            `- SHA do check: \`${result.checkSha}\``,
+            `- Conclusão: **${result.conclusion}**`,
+            `- Suíte: fixture-agendamento (saída ${exitCode}, ${result.suites[0].durationMs} ms)`,
+            `- [Execução no GitHub Actions](${result.runUrl})`,
+            '',
+          ].join('\n');
+          writeFileSync('evidence/resultado.json', JSON.stringify(result, null, 2) + '\n');
+          writeFileSync('evidence/summary.md', summary);
+          appendFileSync(env.GITHUB_STEP_SUMMARY, summary);
+          console.log(summary);
+          NODE
+          exit "$EXIT_CODE"
+      - name: Anexar evidência
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: evidencia-${{ inputs.cenario }}
+          path: evidence/
+          if-no-files-found: error
