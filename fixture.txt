@@ -1,1 +1,1 @@
-agendamento-sintetico: inicial
+agendamento-sintetico: confirmado
